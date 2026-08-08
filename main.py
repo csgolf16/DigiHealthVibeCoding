@@ -154,13 +154,17 @@ class ConsoleView:
                     print("  [!] Invalid input. Please enter a numerical value.")
         return updated_data
 
-    def display_diagnostic_report(self, score, category):
-        print("\n==============================")
-        print("   DIAGNOSTIC RISK REPORT   ")
-        print("==============================")
+ def display_diagnostic_report(self, score, category):
+        print("\n******************************************")
+        print("------------------------------------------")
+        print("         OFFICIAL MEDICAL RECEIPT         ")
+        print("          DIAGNOSTIC RISK REPORT          ")
+        print("------------------------------------------")
         print(f" Total Score   : {score}")
         print(f" Risk Category : {category.upper()}")
-        print("==============================\n")
+        print("------------------------------------------")
+        print("      *** CONFIDENTIAL WARNING ***        ")
+        print("******************************************\n")
 
 
 # ==========================================
