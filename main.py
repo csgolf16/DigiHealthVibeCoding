@@ -1,312 +1,239 @@
-"""
-Diabetes Risk Scoring System
-Architecture: 4-Tier (Model, Service, View, Controller)
-"""
-
-import statistics
-import time
-import sys
-import io
-import unittest
-from unittest.mock import patch
-
+import streamlit as st
+import sqlite3
 
 # ==========================================
-# 1. DATA ACCESS LAYER (The Model)
+# 1. Core Scoring Engine
 # ==========================================
-class PatientModel:
-    """Manages raw patient data, retrieval, and initial data cleanup."""
+class ADADiabetesRiskScorer:
+    """A scoring system based on the ADA Type 2 Diabetes Risk Test."""
     
     def __init__(self):
-        # 4 sample patients with baseline metrics
-        # Patient 2 has a BMI of 0, which needs to be corrected automatically.
-        self._patients = {
-            "101": {"Glucose": 95.0,  "BMI": 22.5, "Age": 35.0, "BloodPressure": 115.0},
-            "102": {"Glucose": 110.0, "BMI": 0.0,  "Age": 50.0, "BloodPressure": 130.0},
-            "103": {"Glucose": 145.0, "BMI": 32.1, "Age": 65.0, "BloodPressure": 145.0},
-            "104": {"Glucose": 105.0, "BMI": 27.5, "Age": 45.0, "BloodPressure": 125.0},
+        self.HIGH_RISK_THRESHOLD = 5
+
+    def calculate_bmi(self, weight_kg, height_m):
+        if height_m <= 0:
+            return 0
+        return weight_kg / (height_m ** 2)
+
+    def calculate_risk(self, age, gender, family_history, hypertension, 
+                       physically_active, weight_kg, height_m, history_gestational=False):
+        score = 0
+        
+        if age >= 60: score += 3
+        elif 50 <= age <= 59: score += 2
+        elif 40 <= age <= 49: score += 1
+            
+        if gender.lower() == 'male': score += 1
+        if gender.lower() == 'female' and history_gestational: score += 1
+        if family_history: score += 1
+        if hypertension: score += 1
+        if not physically_active: score += 1
+            
+        bmi = self.calculate_bmi(weight_kg, height_m)
+        if bmi >= 40: score += 3
+        elif 30 <= bmi < 40: score += 2
+        elif 25 <= bmi < 30: score += 1
+            
+        return {
+            "total_score": score,
+            "risk_level": "High Risk" if score >= self.HIGH_RISK_THRESHOLD else "Low Risk",
+            "bmi": round(bmi, 1)
         }
-        self._clean_data()
 
-    def _clean_data(self):
-        """Finds any patient with BMI == 0 and replaces it with the median BMI of others."""
-        valid_bmis = [p["BMI"] for p in self._patients.values() if p["BMI"] > 0]
-        
-        # Calculate median (default to 25.0 if no valid BMIs exist)
-        median_bmi = statistics.median(valid_bmis) if valid_bmis else 25.0
-        
-        for pid, data in self._patients.items():
-            if data["BMI"] == 0:
-                self._patients[pid]["BMI"] = median_bmi
+# ==========================================
+# 2. Database Manager
+# ==========================================
+class PatientDatabase:
+    """Handles all SQLite3 database operations for patient records."""
+    
+    def __init__(self, db_name="patients.db"):
+        self.conn = sqlite3.connect(db_name, check_same_thread=False)
+        self.conn.row_factory = sqlite3.Row 
+        self.cursor = self.conn.cursor()
+        self._create_table()
 
-    def get_all_patient_ids(self):
-        """Returns a list of all valid patient IDs."""
-        return list(self._patients.keys())
+    def _create_table(self):
+        self.cursor.execute("""
+            CREATE TABLE IF NOT EXISTS patients (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                age INTEGER,
+                gender TEXT,
+                family_history BOOLEAN,
+                hypertension BOOLEAN,
+                physically_active BOOLEAN,
+                weight_kg REAL,
+                height_m REAL,
+                history_gestational BOOLEAN,
+                last_score INTEGER,
+                last_risk_level TEXT
+            )
+        """)
+        self.conn.commit()
+
+    def add_patient(self, name, age, gender, family_history, hypertension, 
+                    physically_active, weight_kg, height_m, history_gestational):
+        self.cursor.execute("""
+            INSERT INTO patients 
+            (name, age, gender, family_history, hypertension, physically_active, weight_kg, height_m, history_gestational)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (name, age, gender, family_history, hypertension, physically_active, weight_kg, height_m, history_gestational))
+        self.conn.commit()
+        return self.cursor.lastrowid
+
+    def get_all_patients(self):
+        """Used to populate the Streamlit dropdown menu."""
+        self.cursor.execute("SELECT id, name FROM patients ORDER BY name")
+        return self.cursor.fetchall()
 
     def get_patient(self, patient_id):
-        """Retrieves a specific patient's profile."""
-        return self._patients.get(str(patient_id))
+        self.cursor.execute("SELECT * FROM patients WHERE id = ?", (patient_id,))
+        return self.cursor.fetchone()
 
-    def update_patient(self, patient_id, new_data):
-        """Updates a patient's metrics."""
-        if patient_id in self._patients:
-            self._patients[patient_id].update(new_data)
-            return True
-        return False
+    def update_patient(self, patient_id, age, weight_kg, hypertension, physically_active):
+        """Updates measurements that commonly change over time."""
+        self.cursor.execute("""
+            UPDATE patients 
+            SET age = ?, weight_kg = ?, hypertension = ?, physically_active = ?
+            WHERE id = ?
+        """, (age, weight_kg, hypertension, physically_active, patient_id))
+        self.conn.commit()
 
+    def save_assessment_results(self, patient_id, score, risk_level):
+        self.cursor.execute("""
+            UPDATE patients SET last_score = ?, last_risk_level = ? WHERE id = ?
+        """, (score, risk_level, patient_id))
+        self.conn.commit()
 
 # ==========================================
-# 2. BUSINESS LOGIC LAYER (The Service)
+# 3. Streamlit Application
 # ==========================================
-class RiskScoringService:
-    """Handles pure clinical decision rules and scoring."""
+
+# Initialize components
+@st.cache_resource
+def get_db():
+    return PatientDatabase()
+
+db = get_db()
+scorer = ADADiabetesRiskScorer()
+
+st.set_page_config(page_title="Diabetes Risk Tracker", page_icon="🩺")
+st.title("🩺 Diabetes Risk Tracker")
+
+# Navigation Sidebar
+menu = ["Register New Patient", "Update & Assess Patient"]
+choice = st.sidebar.selectbox("Navigation", menu)
+
+if choice == "Register New Patient":
+    st.header("Register New Patient")
     
-    @staticmethod
-    def _score_glucose(val):
-        if val < 100: return 0
-        if val <= 125: return 1
-        return 2
-
-    @staticmethod
-    def _score_bmi(val):
-        if val < 25.0: return 0
-        if val <= 29.9: return 1
-        return 2
-
-    @staticmethod
-    def _score_age(val):
-        if val < 40: return 0
-        if val <= 59: return 1
-        return 2
-
-    @staticmethod
-    def _score_bp(val):
-        if val < 120: return 0
-        if val <= 139: return 1
-        return 2
-
-    def calculate_risk(self, metrics):
-        """
-        Calculates the total risk score and categorizes it.
-        Low Risk (0-2), Moderate Risk (3-5), High Risk (6+)
-        """
-        score = (
-            self._score_glucose(metrics.get("Glucose", 0)) +
-            self._score_bmi(metrics.get("BMI", 0)) +
-            self._score_age(metrics.get("Age", 0)) +
-            self._score_bp(metrics.get("BloodPressure", 0))
-        )
+    with st.form("registration_form"):
+        col1, col2 = st.columns(2)
         
-        if score <= 2:
-            category = "Low Risk"
-        elif score <= 5:
-            category = "Moderate Risk"
-        else:
-            category = "High Risk"
+        with col1:
+            name = st.text_input("Full Name")
+            age = st.number_input("Age", min_value=0, max_value=120, value=30)
+            gender = st.selectbox("Gender", ["Male", "Female"])
+            height_m = st.number_input("Height (meters)", min_value=0.5, max_value=3.0, value=1.75, step=0.01)
+            weight_kg = st.number_input("Weight (kg)", min_value=10.0, max_value=300.0, value=70.0, step=0.1)
             
-        return score, category
-
-
-# ==========================================
-# 3. PRESENTATION LAYER (The View)
-# ==========================================
-class ConsoleView:
-    """Handles user interface layouts, data presentation, and input capture."""
-    
-    def display_main_menu(self):
-        print("\n=== Diabetes Risk Scoring System ===")
-        print("1. Assess Patient Risk")
-        print("2. Exit")
-        return input("Select an option (1-2): ").strip()
-
-    def display_patient_list(self, patient_ids):
-        print("\n--- Valid Patient IDs ---")
-        print(" | ".join(patient_ids))
-        print("-------------------------")
-
-    def prompt_patient_id(self):
-        return input("Enter Patient ID to assess: ").strip()
-
-    def display_error(self, message):
-        print(f"\n[!] ERROR: {message}")
-
-    def display_patient_profile(self, patient_id, data):
-        print(f"\n--- Clinical Profile for Patient {patient_id} ---")
-        for key, value in data.items():
-            print(f"  {key}: {value}")
-        print("---------------------------------------")
-
-    def prompt_modifications(self, current_data):
-        print("\nWould you like to modify any metrics before calculating?")
-        print("(Enter a new number, or press ENTER to keep current value)")
+        with col2:
+            st.write("Health History")
+            family_history = st.checkbox("Immediate family history of diabetes?")
+            hypertension = st.checkbox("Diagnosed with high blood pressure?")
+            physically_active = st.checkbox("Regularly physically active?", value=True)
+            history_gestational = st.checkbox("History of gestational diabetes? (Females only)")
+            
+        submit_btn = st.form_submit_button("Register & Assess")
         
-        updated_data = {}
-        for key, current_val in current_data.items():
-            while True:
-                user_input = input(f"  {key} [{current_val}]: ").strip()
-                if not user_input:
-                    updated_data[key] = current_val
-                    break
-                try:
-                    updated_data[key] = float(user_input)
-                    break
-                except ValueError:
-                    print("  [!] Invalid input. Please enter a numerical value.")
-        return updated_data
-
- def display_diagnostic_report(self, score, category):
-        print("\n******************************************")
-        print("------------------------------------------")
-        print("         OFFICIAL MEDICAL RECEIPT         ")
-        print("          DIAGNOSTIC RISK REPORT          ")
-        print("------------------------------------------")
-        print(f" Total Score   : {score}")
-        print(f" Risk Category : {category.upper()}")
-        print("------------------------------------------")
-        print("      *** CONFIDENTIAL WARNING ***        ")
-        print("******************************************\n")
-
-
-# ==========================================
-# 4. ORCHESTRATION LAYER (The Controller)
-# ==========================================
-class ApplicationController:
-    """Manages workflow and coordinates interactions between layers."""
-    
-    def __init__(self, model, service, view):
-        self.model = model
-        self.service = service
-        self.view = view
-
-    def run(self):
-        while True:
-            choice = self.view.display_main_menu()
-            
-            if choice == '1':
-                self._handle_risk_assessment()
-            elif choice == '2':
-                print("\nExiting system. Goodbye!")
-                break
+        if submit_btn:
+            if not name:
+                st.error("Please enter a name.")
             else:
-                self.view.display_error("Invalid selection. Please choose 1 or 2.")
-
-    def _handle_risk_assessment(self):
-        # 1. Get and show valid IDs
-        patient_ids = self.model.get_all_patient_ids()
-        self.view.display_patient_list(patient_ids)
-        
-        # 2. Ask user for ID selection
-        selected_id = self.view.prompt_patient_id()
-        
-        if not selected_id.isdigit():
-            self.view.display_error("Patient ID must be a number.")
-            return
-            
-        if selected_id not in patient_ids:
-            self.view.display_error("Patient ID not found in the database.")
-            return
-
-        # 3. Fetch and display profile
-        profile = self.model.get_patient(selected_id)
-        self.view.display_patient_profile(selected_id, profile)
-        
-        # 4. Prompt for overrides
-        updated_profile = self.view.prompt_modifications(profile)
-        
-        # Save updates to model
-        self.model.update_patient(selected_id, updated_profile)
-        
-        # 5. Calculate Risk
-        final_profile = self.model.get_patient(selected_id)
-        score, category = self.service.calculate_risk(final_profile)
-        
-        # 6. Display Report
-        self.view.display_diagnostic_report(score, category)
+                # Save to database
+                new_id = db.add_patient(
+                    name, age, gender.lower(), family_history, hypertension, 
+                    physically_active, weight_kg, height_m, history_gestational
+                )
+                
+                # Calculate initial score
+                result = scorer.calculate_risk(
+                    age, gender, family_history, hypertension, 
+                    physically_active, weight_kg, height_m, history_gestational
+                )
+                
+                # Save results back to DB
+                db.save_assessment_results(new_id, result["total_score"], result["risk_level"])
+                
+                st.success(f"Patient {name} registered successfully!")
+                
+                # Display Results
+                st.subheader("Initial Assessment Results")
+                st.metric("Computed BMI", result["bmi"])
+                st.metric("Total Score", result["total_score"])
+                st.metric("Risk Level", result["risk_level"])
 
 
-# ==========================================
-# 5. AUTOMATED TESTING SUITE (3-Tier)
-# ==========================================
-class TestDiabetesRiskSystem(unittest.TestCase):
+elif choice == "Update & Assess Patient":
+    st.header("Update Patient Vitals")
     
-    def setUp(self):
-        self.model = PatientModel()
-        self.service = RiskScoringService()
-        self.view = ConsoleView()
-        self.controller = ApplicationController(self.model, self.service, self.view)
-
-    # --- TIER 1: UNIT TESTS ---
-    def test_model_data_cleanup(self):
-        """Verify the model properly fixes a BMI of 0 with the median of valid BMIs."""
-        # Patient 102 originally had BMI 0. Median of (22.5, 32.1, 27.5) is 27.5.
-        p102 = self.model.get_patient("102")
-        self.assertEqual(p102["BMI"], 27.5)
-
-    def test_service_scoring_logic(self):
-        """Verify the business logic correctly assigns scores and categories."""
-        # Extreme Low Risk
-        low_profile = {"Glucose": 90, "BMI": 22, "Age": 30, "BloodPressure": 110}
-        score, cat = self.service.calculate_risk(low_profile)
-        self.assertEqual(score, 0)
-        self.assertEqual(cat, "Low Risk")
-
-        # Extreme High Risk
-        high_profile = {"Glucose": 150, "BMI": 35, "Age": 65, "BloodPressure": 145}
-        score, cat = self.service.calculate_risk(high_profile)
-        self.assertEqual(score, 8)
-        self.assertEqual(cat, "High Risk")
-
-    # --- TIER 2: END-TO-END (E2E) TESTS ---
-    @patch('sys.stdout', new_callable=io.StringIO)
-    @patch('builtins.input', side_effect=['1', '103', '', '', '', '', '2'])
-    def test_e2e_workflow(self, mock_input, mock_stdout):
-        """Simulate a complete user journey looping through layers."""
-        self.controller.run()
-        output = mock_stdout.getvalue()
-        
-        # Assertions to ensure standard lifecycle occurred
-        self.assertIn("Valid Patient IDs", output)
-        self.assertIn("Clinical Profile for Patient 103", output)
-        self.assertIn("DIAGNOSTIC RISK REPORT", output)
-        # Patient 103 (default values) should trigger high risk based on logic
-        self.assertIn("HIGH RISK", output)
-        self.assertIn("Exiting system. Goodbye!", output)
-
-    # --- TIER 3: PERFORMANCE BENCHMARKING ---
-    def test_performance_benchmark(self):
-        """Test how fast the scoring engine runs on high volume data."""
-        test_profile = {"Glucose": 110.0, "BMI": 28.5, "Age": 45.0, "BloodPressure": 130.0}
-        iterations = 100_000
-        
-        start_time = time.perf_counter()
-        for _ in range(iterations):
-            self.service.calculate_risk(test_profile)
-        end_time = time.perf_counter()
-        
-        duration = end_time - start_time
-        print(f"\n[PERFORMANCE] {iterations} risk calculations executed in {duration:.4f} seconds.")
-        # Ensure it processes 100k records in less than 0.5 seconds (standard for this complexity)
-        self.assertLess(duration, 0.5)
-
-
-# ==========================================
-# ENTRY POINT & CONFIGURATION
-# ==========================================
-# TOGGLE THIS VARIABLE:
-# False = Run Application normally
-# True = Run Automated Testing Suite
-RUN_TEST_SUITE = False
-
-if __name__ == "__main__":
-    if RUN_TEST_SUITE:
-        print("Launching Automated 3-Tier Testing Suite...\n")
-        # Add exit=False to prevent Jupyter/IPython from crashing
-        unittest.main(argv=['first-arg-is-ignored'], exit=False)
+    patients = db.get_all_patients()
+    
+    if not patients:
+        st.info("No patients found in the database. Please register a patient first.")
     else:
-        # Instantiate and run the 4-Tier Application
-        app_model = PatientModel()
-        app_service = RiskScoringService()
-        app_view = ConsoleView()
+        # Create a dictionary mapping names to IDs for the dropdown
+        patient_dict = {f"{p['name']} (ID: {p['id']})": p['id'] for p in patients}
+        selected_patient_str = st.selectbox("Select Patient", list(patient_dict.keys()))
+        selected_id = patient_dict[selected_patient_str]
         
-        app_controller = ApplicationController(app_model, app_service, app_view)
-        app_controller.run()
+        # Load patient's current data
+        patient_data = db.get_patient(selected_id)
+        
+        with st.form("update_form"):
+            st.write(f"**Updating records for:** {patient_data['name']}")
+            
+            # Fields that commonly change
+            new_age = st.number_input("Age", value=patient_data["age"])
+            new_weight = st.number_input("Weight (kg)", value=float(patient_data["weight_kg"]))
+            new_hypertension = st.checkbox("Diagnosed with high blood pressure?", value=bool(patient_data["hypertension"]))
+            new_active = st.checkbox("Regularly physically active?", value=bool(patient_data["physically_active"]))
+            
+            update_btn = st.form_submit_button("Update & Recalculate Risk")
+            
+            if update_btn:
+                # Update DB
+                db.update_patient(selected_id, new_age, new_weight, new_hypertension, new_active)
+                
+                # Fetch fresh data to ensure we pass exactly what's in the DB to the scorer
+                updated_data = db.get_patient(selected_id)
+                
+                # Calculate new score
+                result = scorer.calculate_risk(
+                    age=updated_data["age"],
+                    gender=updated_data["gender"],
+                    family_history=bool(updated_data["family_history"]),
+                    hypertension=bool(updated_data["hypertension"]),
+                    physically_active=bool(updated_data["physically_active"]),
+                    weight_kg=updated_data["weight_kg"],
+                    height_m=updated_data["height_m"],
+                    history_gestational=bool(updated_data["history_gestational"])
+                )
+                
+                # Save new score to DB
+                db.save_assessment_results(selected_id, result["total_score"], result["risk_level"])
+                
+                st.success("Records updated successfully!")
+                
+                # Display New Results side-by-side with previous results if they exist
+                st.subheader("Latest Assessment Results")
+                col1, col2, col3 = st.columns(3)
+                
+                with col1:
+                    st.metric("Computed BMI", result["bmi"])
+                with col2:
+                    st.metric("New Total Score", result["total_score"], 
+                              delta=result["total_score"] - (patient_data["last_score"] or 0), 
+                              delta_color="inverse")
+                with col3:
+                    st.metric("Risk Level", result["risk_level"])
